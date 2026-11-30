@@ -24,8 +24,8 @@
     const p=x=>String(x).padStart(2,'0'); return (d?d+'d ':'')+p(h)+':'+p(m)+':'+p(s);
   }
   function reasonText(code) {
-    const labels={overtemp:'over-temperature',overcurrent:'overcurrent',overvoltage:'over-voltage',undervoltage:'under-voltage'};
-    return code ? (labels[code] || String(code).replace(/_/g,' ')) : '';
+    const labels={overcurrent:'overcurrent',overvoltage:'over-voltage',undervoltage:'under-voltage',sensor_unavailable:'electrical sensor reading invalid or stale',sensor_disabled:'electrical sensor disabled',communication_timeout:'control communication timeout',none:''};
+    return code && code!=='none' ? (labels[code] || String(code).replace(/_/g,' ')) : '';
   }
 
   // Navigation only includes the sections available in the current login state.
@@ -48,20 +48,32 @@
 
   function renderStatus(data) {
     const reason=reasonText(data.trip_reason); let state='unknown',label='Not reported',note='The device is online but has not reported a protection status yet.';
-    if(data.system_status==='normal'){state='normal';label='Normal';note='All readings are within safe limits.';}
-    else if(data.system_status==='warning'){state='warning';label='Warning';note=reason?'Warning: '+reason+'. Readings are approaching unsafe limits.':'Readings are approaching unsafe limits.';}
-    else if(data.system_status==='critical'){state='critical';label='Critical';note=reason?'Unsafe condition: '+reason+'.':'An unsafe condition was detected.';if(data.relay==='off')note+=' The outlet was disconnected.';}
+    if(data.system_status==='normal'){state='normal';label='Normal';note='Outlet enabled; measured voltage and current are within configured limits. Temperature is monitored only.';}
+    else if(data.system_status==='warning'){state='warning';label='Warning';note=reason?'Outlet off: '+reason+'. Check readings before enabling.':'Check readings before enabling.';}
+    else if(data.system_status==='critical'){state='critical';label='Critical';note=reason?'Unsafe condition: '+reason+'.':'An unsafe condition was detected.';if(data.relay==='off')note+=' Relay commanded OFF. Inspect the cause, then Turn OFF and Turn ON to attempt a reset.';}
+    else if(data.system_status==='standby'){state='unknown';label='Standby';note='Outlet OFF. Turn OFF, then Turn ON to enable after checking the load.';}
+    else if(data.system_status==='unavailable'){state='warning';label='Protection unavailable';note='Both electrical sensors must be enabled before the outlet can turn ON.';}
+    else if(data.system_status==='sleep'){state='unknown';label='Sleep requested';note='Outlet OFF; low-power implementation pending.';}
     setState('status-panel',state);setText('system-status',label);setText('status-note',note);
   }
   function setControlMessage(message){setText('control-msg',message||'');}
+  function styleOutletButtons(state) {
+    for (const value of ['on','off']) {
+      const button = $('btn-' + value);
+      if (!button) continue;
+      const active = state === value;
+      button.classList.toggle('btn-primary', active);
+      button.setAttribute('aria-pressed', String(active));
+    }
+  }
   function renderOutlet(data) {
     const state=data.relay==='on'?'on':data.relay==='off'?'off':'unknown';let label=state==='on'?'ON':state==='off'?'OFF':'--';
     const cid=num(data.command_id),ack=num(data.ack_id);
-    if(Number.isFinite(cid)&&Number.isFinite(ack)&&cid>ack&&data.relay_command)label+=' · switching to '+String(data.relay_command).toUpperCase()+'…';
-    setState('outlet-panel',state);setText('outlet-status',label);
-    if(pendingCommand&&Number.isFinite(ack)&&ack>=pendingCommand.id){
+    if(Number.isFinite(cid)&&Number.isFinite(ack)&&cid!==ack&&data.relay_command)label+=' · switching to '+String(data.relay_command).toUpperCase()+'…';
+    setState('outlet-panel',state);setText('outlet-status',label);styleOutletButtons(state);
+    if(pendingCommand&&Number.isFinite(ack)&&ack===pendingCommand.id){
       setControlMessage(data.relay===pendingCommand.state?'Done: the outlet is '+pendingCommand.state.toUpperCase()+'.':'The device did not switch the outlet. Check the system status above.');pendingCommand=null;
-    }
+    } else if(pendingCommand && Date.now()-pendingCommand.at>12000){setControlMessage('No device acknowledgement. Check the outlet and retry.');pendingCommand=null;}
   }
   const SENSOR_BITS = {voltage:2,current:4,temperature:8};
   let sensorMask = 14;
@@ -69,7 +81,7 @@
   function sensorEnabled(name, mask=sensorMask){return (mask & SENSOR_BITS[name]) !== 0;}
   function sensorValue(value, enabled, digits, valid=true){
     if(!enabled)return 'offline';
-    if(!valid || value===null || value===undefined || value==='')return '0';
+    if(!valid || value===null || value===undefined || value==='')return '--';
     return fmt(value,digits);
   }
   function updateSensorControls(mask){
@@ -87,13 +99,11 @@
   function updateMonitoring(data) {
     const mask=Number.isFinite(num(data.test_mask))?Number(data.test_mask):sensorMask;
     updateSensorControls(mask);
-    const vOn=sensorEnabled('voltage',mask),iOn=sensorEnabled('current',mask),tOn=sensorEnabled('temperature',mask);
+    const actualMask=Number.isFinite(num(data.device_test_mask))?Number(data.device_test_mask):mask;
+    const vOn=sensorEnabled('voltage',actualMask),iOn=sensorEnabled('current',actualMask),tOn=sensorEnabled('temperature',actualMask);
     setText('voltage',sensorValue(data.voltage,vOn,1));
     setText('current',sensorValue(data.current,iOn,2));
     setText('temperature',sensorValue(data.temperature,tOn,1,data.temperature_valid!==false));
-    let power=num(data.power);
-    if(!Number.isFinite(power)&&vOn&&iOn){const v=num(data.voltage),i=num(data.current);power=(Number.isFinite(v)?v:0)*(Number.isFinite(i)?i:0);}
-    setText('power',vOn&&iOn?(Number.isFinite(power)?power.toFixed(0):'0'):'offline');
     setText('uptime',fmtUptime(data.uptime_s));setText('link-state','Online');
     const age=num(data.age_seconds);setText('link-age',Number.isFinite(age)?Math.round(age)+' s ago':'');
     renderStatus(data);renderOutlet(data);
@@ -102,12 +112,12 @@
     }
   }
   function showOffline(data, unreachable) {
-    ['voltage','current','temperature','power'].forEach(id=>setText(id,'offline'));
+    ['voltage','current','temperature'].forEach(id=>setText(id,'offline'));
     setText('uptime','--');
     const age=data?num(data.age_seconds):NaN;setText('link-state','Offline');setText('link-age',Number.isFinite(age)?'last seen '+Math.round(age)+' s ago':'');
     setState('status-panel','offline');setText('system-status','Device offline');
-    setText('status-note',unreachable?'Cannot reach the server.':'No recent data from the device. Check its power and Wi-Fi.');
-    setState('outlet-panel','unknown');setText('outlet-status','--');
+    setText('status-note',unreachable?'Cannot reach the server. Electrical status is unknown.':'No recent data from the device. Electrical status and outlet state cannot be confirmed; local protection operates independently.');
+    setState('outlet-panel','unknown');setText('outlet-status','--');styleOutletButtons('unknown');
   }
   async function getSensorData(){
     try{const r=await fetch('/api/readings',{cache:'no-store'});const d=await r.json().catch(()=>null);if(!r.ok||!d||!d.online){showOffline(d,false);return;}updateMonitoring(d);}
@@ -119,15 +129,17 @@
   function applyControlVisibility(){
     const manual=currentMode==='MAINTENANCE';
     $('control-buttons').hidden=!(isAdmin&&manual);
-    $('control-locked').hidden=!(!isAdmin||!manual);
-    if(isAdmin&&!manual){setText('control-locked-text','Outlet control is available in MAINTENANCE mode only. Switch the Operating Mode above to MAINTENANCE.');$('control-login-btn').hidden=true;}
+    $('control-locked').hidden=!(manual&&!isAdmin);
+    document.querySelector('.control-hint').hidden=!manual;
+    $('control-msg').hidden=!manual;
+    if(isAdmin&&!manual){setText('control-locked-text','Outlet control is available in MAINTENANCE only.');$('control-login-btn').hidden=true;}
     else if(!isAdmin){setText('control-locked-text',controlEnabled?'Log in as admin to switch the outlet.':'Outlet control is disabled until an admin password is configured.');$('control-login-btn').hidden=!controlEnabled;}
   }
   function updateModeUi(mode, message=''){
     currentMode=mode;
     const badge=$('mode-current');if(badge){badge.textContent=modeLabel(mode);badge.dataset.mode=mode;}
     document.querySelectorAll('[data-mode-button]').forEach(b=>{b.classList.toggle('active',b.dataset.modeButton===mode);b.disabled=modeBusy;});
-    const descriptions={AUTO:'Automatic monitoring is active. Live readings update as data arrives, and sensor readings are saved to the database every 3 minutes.',MAINTENANCE:'Live voltage, current, and temperature readings continue updating. Automatic history logging is paused, and the admin can manually switch the outlet ON or OFF.',SLEEP:'Sleep mode has been requested. The ESP-01S must remain awake to receive commands while the Arduino enters low-power sleep.'};
+    const descriptions={AUTO:'Automatic electrical monitoring and protection are active. Manual outlet control is available only in MAINTENANCE. Readings are saved every 3 minutes.',MAINTENANCE:'Live voltage, current, and temperature readings continue updating. Automatic history logging is paused, and the admin can manually switch the outlet ON or OFF.',SLEEP:'Sleep mode has been requested. The ESP-01S must remain awake to receive commands while the Arduino enters low-power sleep.'};
     setText('mode-description',descriptions[mode]||descriptions.AUTO);
     setText('mode-message',message);
     const wakeActions=$('maintenance-actions');
@@ -173,7 +185,7 @@
   function closeLogin(){resetPwView();const d=$('login-dialog');if(typeof d.close==='function'){if(d.open)d.close();}else d.removeAttribute('open');}
   async function submitLogin(e){e.preventDefault();setText('login-error','');try{const r=await fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:$('login-password').value})});if(r.ok){closeLogin();$('login-password').value='';await loadSession();setControlMessage('Logged in.');}else if(r.status===429)setText('login-error','Too many attempts. Try again in a minute.');else if(r.status===403)setText('login-error','Admin login is not configured on the server.');else if(r.status===401)setText('login-error','Wrong password.');else setText('login-error','Server replied HTTP '+r.status+' (is this the MySmartPlug server.py?)');}catch(e){console.error('Login failed:',e);setText('login-error','Login error: '+(e&&e.message?e.message:e));}}
   async function logout(){try{await fetch('/api/logout',{method:'POST'});}catch(e){}isAdmin=false;updateAuthUi();setControlMessage('Logged out.');}
-  async function sendRelay(state){if(sending)return;sending=true;$('btn-on').disabled=$('btn-off').disabled=true;try{const r=await fetch('/api/relay',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({state})});if(r.status===401){isAdmin=false;updateAuthUi();setControlMessage('Session expired. Please log in again.');openLogin();return;}if(r.status===409){setControlMessage('Switch to MAINTENANCE mode first to control the outlet.');return;}if(!r.ok)throw new Error('HTTP '+r.status);const d=await r.json();const id=num(d.command_id);pendingCommand=Number.isFinite(id)?{id,state}:null;setControlMessage('Command sent: '+state.toUpperCase()+'. Waiting for the device…');getSensorData();}catch(e){setControlMessage('Command failed: '+e.message);}finally{sending=false;$('btn-on').disabled=$('btn-off').disabled=false;}}
+  async function sendRelay(state){if(sending||!isAdmin||currentMode!=='MAINTENANCE')return;sending=true;$('btn-on').disabled=$('btn-off').disabled=true;try{const r=await fetch('/api/relay',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({state})});if(r.status===401){isAdmin=false;updateAuthUi();setControlMessage('Session expired. Please log in again.');openLogin();return;}if(r.status===409){setControlMessage('Device is offline, not ready, or not in MAINTENANCE. Check status and mode.');return;}if(!r.ok)throw new Error('HTTP '+r.status);const d=await r.json();const id=num(d.command_id);pendingCommand=Number.isFinite(id)?{id,state,at:Date.now()}:null;setControlMessage('Command sent: '+state.toUpperCase()+'. Waiting for the device…');getSensorData();}catch(e){setControlMessage('Command failed: '+e.message);}finally{sending=false;$('btn-on').disabled=$('btn-off').disabled=false;}}
 
   function escapeHtml(v){return String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
   function parseDate(value){const d=new Date(value);return Number.isNaN(d.getTime())?null:d;}
@@ -225,8 +237,8 @@
     const total=historyRecords.length,pages=Math.max(1,Math.ceil(total/HISTORY_PAGE_SIZE));
     historyPage=Math.min(Math.max(1,historyPage),pages);
     const start=(historyPage-1)*HISTORY_PAGE_SIZE,rows=historyRecords.slice(start,start+HISTORY_PAGE_SIZE);
-    if(!rows.length)body.innerHTML='<tr><td colspan="7">No sensor measurements recorded for this period. AUTO mode saves a reading every 3 minutes while the device is online.</td></tr>';
-    else body.innerHTML=rows.map((x,i)=>`<tr><td>${start+i+1}</td><td>${escapeHtml(dateLabel(x.timestamp))}</td><td>${fmt(x.voltage,1)}</td><td>${fmt(x.current,2)}</td><td>${fmt(x.temperature,1)}</td><td>${fmt(x.power,0)}</td><td>${escapeHtml(x.mode||'—')}</td></tr>`).join('');
+    if(!rows.length)body.innerHTML='<tr><td colspan="6">No sensor measurements recorded for this period. AUTO mode saves a reading every 3 minutes while the device is online.</td></tr>';
+    else body.innerHTML=rows.map((x,i)=>`<tr><td>${start+i+1}</td><td>${escapeHtml(dateLabel(x.timestamp))}</td><td>${fmt(x.voltage,1)}</td><td>${fmt(x.current,2)}</td><td>${fmt(x.temperature,1)}</td><td>${escapeHtml(x.mode||'—')}</td></tr>`).join('');
     setText('history-log-count',`${total} sensor measurement records in selected period`);
     setText('history-page-label',`Page ${historyPage} of ${pages}`);
     $('history-prev').disabled=historyPage<=1;$('history-next').disabled=historyPage>=pages;
@@ -258,7 +270,7 @@
       if(r.status===401){isAdmin=false;updateAuthUi();return;}
       const d=await r.json();if(!r.ok)throw new Error(d.error||'Unable to load history');
       window.lastHistoryData=d;renderHistory(d);
-    }catch(e){setText('history-status','Could not load database history.');const body=$('history-body');if(body)body.innerHTML=`<tr><td colspan="7">${escapeHtml(e.message)}</td></tr>`;}
+    }catch(e){setText('history-status','Could not load database history.');const body=$('history-body');if(body)body.innerHTML=`<tr><td colspan="6">${escapeHtml(e.message)}</td></tr>`;}
   }
   $('history-range').addEventListener('change',()=>{if(window.lastHistoryData)renderHistory(window.lastHistoryData);else loadHistory();});
   $('history-prev').addEventListener('click',()=>{historyPage--;renderHistoryTable();});

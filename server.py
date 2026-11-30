@@ -2,7 +2,7 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from http.cookies import SimpleCookie
 from urllib.parse import unquote, urlsplit, parse_qs
 from pathlib import Path
-import hmac, json, os, secrets, socket, sqlite3, threading, time
+import hmac, json, math, os, secrets, socket, sqlite3, threading, time
 from datetime import datetime, timezone
 
 # MySmartPlug local web server + persistent SQLite history
@@ -22,12 +22,13 @@ LOG_INTERVAL_SECONDS = 180  # 3 minutes, as required by the finals rubric
 WEB_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.path.join(WEB_DIR, 'mysmartplug_history.sqlite3')
 ALLOWED_EXTENSIONS = {'.html','.htm','.css','.js','.png','.jpg','.jpeg','.gif','.svg','.ico','.webp','.woff','.woff2','.txt'}
-READING_FIELDS = ('voltage','current','temperature','temperature_valid','power','voltage_source','current_source','relay','system_status','trip_reason','uptime_s','ack_id','device_mode','sleep_event')
+READING_FIELDS = ('voltage','current','temperature','temperature_valid','voltage_source','current_source','relay','system_status','trip_reason','uptime_s','ack_id','device_mode','sleep_event','device_test_mask','voltage_raw_counts','current_raw_counts','esp_uptime_s','esp_reset_reason','esp_free_heap','wifi_rssi')
 state_lock = threading.RLock()
 latest = None
 last_update = 0.0
 relay_command = None
-command_id = 0
+command_id = int(time.time())
+command_expires = 0.0
 mode_command = 'AUTO'
 mode_command_id = 0
 test_mask = 14  # voltage=2, current=4, temperature=8; enabled by default
@@ -75,9 +76,12 @@ def clean_reading(data):
     for key in READING_FIELDS:
         if key not in data: continue
         value = data[key]
-        if isinstance(value, str): value = value[:40]
+        if isinstance(value, str): value = value[:120 if key == 'esp_reset_reason' else 40]
         elif not isinstance(value, (int, float, bool, type(None))): continue
+        if isinstance(value,float) and not math.isfinite(value): value=None
         result[key] = value
+    if result.get('system_status') not in ('normal','warning','critical','standby','unavailable','sleep'):
+        result['system_status']='unknown'
     return result
 
 
@@ -89,17 +93,14 @@ def log_event(event, details=''):
 def log_sensor_snapshot(snapshot, mode, event='Reading'):
     def numeric(key):
         v=snapshot.get(key)
-        return float(v) if isinstance(v,(int,float)) and not isinstance(v,bool) else None
-    mask = int(snapshot.get('test_mask', test_mask)) if str(snapshot.get('test_mask', test_mask)).lstrip('-').isdigit() else test_mask
+        return float(v) if isinstance(v,(int,float)) and not isinstance(v,bool) and math.isfinite(v) else None
+    mask = snapshot.get('device_test_mask', test_mask)
+    if type(mask) is not int or not 0<=mask<=15: mask=test_mask
     voltage=numeric('voltage') if (mask & 2) else None
     current=numeric('current') if (mask & 4) else None
     temperature=numeric('temperature') if (mask & 8) and snapshot.get('temperature_valid', True) else None
-    if voltage is None and (mask & 2): voltage=0.0
-    if current is None and (mask & 4): current=0.0
-    if temperature is None and (mask & 8) and snapshot.get('temperature_valid', True): temperature=0.0
-    power=numeric('power')
-    if power is None and (mask & 2) and (mask & 4): power=(voltage or 0.0)*(current or 0.0)
-    if power is None and voltage is not None and current is not None: power=voltage*current
+    # Preserve missing measurements as SQL NULL; never substitute V*I for W.
+    power=None  # legacy column retained; never write new power measurements
     with db() as c:
         c.execute('INSERT INTO sensor_logs(timestamp,voltage,current,temperature,power,mode,event) VALUES(?,?,?,?,?,?,?)',
                   (now_iso(),voltage,current,temperature,power,mode,event))
@@ -214,7 +215,7 @@ class MySmartPlugServer(SimpleHTTPRequestHandler):
         try:limit=max(1,min(10000,int(parse_qs(urlsplit(self.path).query).get('limit',['1000'])[0])))
         except ValueError:limit=100
         with db() as c:
-            records=[dict(r) for r in c.execute('SELECT * FROM sensor_logs ORDER BY id DESC LIMIT ?',(limit,))]
+            records=[dict(r) for r in c.execute('SELECT id,timestamp,voltage,current,temperature,mode,event FROM sensor_logs ORDER BY id DESC LIMIT ?',(limit,))]
             sleeps=[dict(r) for r in c.execute('SELECT * FROM sleep_logs ORDER BY id DESC LIMIT 100')]
             count=c.execute('SELECT COUNT(*) FROM sensor_logs').fetchone()[0]
             events=[dict(r) for r in c.execute('SELECT * FROM system_events ORDER BY id DESC LIMIT 10000')]
@@ -231,16 +232,28 @@ class MySmartPlugServer(SimpleHTTPRequestHandler):
             try:self._send_json(500,{'error':'server_error: '+repr(e)})
             except Exception:pass
     def _post_readings(self):
-        global latest,last_update
+        global latest,last_update,relay_command
         supplied=self.headers.get('X-API-Key','')
         if not hmac.compare_digest(supplied.encode(),API_KEY.encode()):self._send_json(401,{'error':'Invalid API key'});return
         data=self._read_json()
         if data is None:self._send_json(400,{'error':'Invalid JSON'});return
         clean=clean_reading(data)
         with state_lock:
+            previous=latest
+            if clean.get('ack_id') == command_id or time.time() > command_expires:
+                relay_command=None
             latest=clean;last_update=time.time();reply={'ok':True,'relay_command':relay_command,'command_id':command_id,'mode_command':mode_command,'mode_command_id':mode_command_id,'test_mask':test_mask}
+        if clean.get('system_status')=='critical' and (not previous or previous.get('system_status')!='critical' or previous.get('trip_reason')!=clean.get('trip_reason')):
+            log_event('Protection trip', str(clean.get('trip_reason','unknown')) + '; relay=' + str(clean.get('relay','unknown')))
+        elif previous and previous.get('system_status')=='critical' and clean.get('system_status')!='critical':
+            log_event('Protection reset', str(clean.get('system_status')))
         update_device_sleep(clean)
-        print('[DEVICE]',clean);self._send_json(200,reply)
+        if previous:
+            for field, label in (('uptime_s', 'Arduino'), ('esp_uptime_s', 'ESP')):
+                before, after = previous.get(field), clean.get(field)
+                if type(before) is int and type(after) is int and after < before:
+                    print('[DIAGNOSTICS]', now_iso(), label, 'uptime decreased:', before, '->', after, 'ESP reset reason:', clean.get('esp_reset_reason'), flush=True)
+        print('[DEVICE]', now_iso(), clean, flush=True);self._send_json(200,reply)
     def _post_login(self):
         if not control_enabled():self._send_json(403,{'error':'admin_password_not_configured'});return
         ip=self._client_ip();now=time.time()
@@ -264,12 +277,16 @@ class MySmartPlugServer(SimpleHTTPRequestHandler):
             with state_lock:sessions.pop(token,None)
         self._send_json(200,{'admin':False},cookie=self._cookie('',0))
     def _post_relay(self):
-        global relay_command,command_id
+        global relay_command,command_id,command_expires
         if not self._is_admin():self._send_json(401,{'error':'login_required'});return
-        if mode_command!='MAINTENANCE':self._send_json(409,{'error':'manual_mode_required'});return
+        if mode_command != 'MAINTENANCE':self._send_json(409,{'error':'maintenance_mode_required'});return
         data=self._read_json() or {};state=data.get('state')
         if state not in ('on','off'):self._send_json(400,{'error':"state must be 'on' or 'off'"});return
-        with state_lock:relay_command=state;command_id+=1;cid=command_id
+        with state_lock:
+            if mode_command != 'MAINTENANCE':self._send_json(409,{'error':'maintenance_mode_required'});return
+            if state=='on' and (latest is None or time.time()-last_update>STALE_AFTER_SECONDS or latest.get('device_mode')!=mode_command or latest.get('system_status') not in ('standby','critical','warning','normal')):
+                self._send_json(409,{'error':'device_not_ready'});return
+            relay_command=state;command_id+=1;cid=command_id;command_expires=time.time()+10
         log_event('Outlet command',state.upper());self._send_json(200,{'ok':True,'relay_command':state,'command_id':cid})
 
     def _post_sensors(self):
@@ -289,11 +306,11 @@ class MySmartPlugServer(SimpleHTTPRequestHandler):
         self._send_json(200,{'ok':True,'test_mask':mask,'note':'Sensor command queued for device firmware.'})
 
     def _post_mode(self):
-        global mode_command,mode_command_id
+        global mode_command,mode_command_id,relay_command
         if not self._is_admin():self._send_json(401,{'error':'login_required'});return
         data=self._read_json() or {};mode=data.get('mode')
         if mode not in ('AUTO','MAINTENANCE','SLEEP'):self._send_json(400,{'error':'mode must be AUTO, MAINTENANCE, or SLEEP'});return
-        with state_lock:previous=mode_command;mode_command=mode;mode_command_id+=1;cid=mode_command_id
+        with state_lock:previous=mode_command;mode_command=mode;mode_command_id+=1;cid=mode_command_id;relay_command=None
         self._send_json(200,{'ok':True,'mode_command':mode,'mode_command_id':cid,'note':'Command queued for device firmware; device confirmation is required.'})
     def list_directory(self,path):self.send_error(404);return None
     def log_message(self,format,*args):pass
@@ -306,13 +323,15 @@ def auto_logger():
         with state_lock:
             snapshot=dict(latest) if latest is not None else None
             fresh=snapshot is not None and time.time()-last_update<=STALE_AFTER_SECONDS
-            mode=mode_command
+            mode=snapshot.get('device_mode') if snapshot else None
             due=time.time()-last_logged_at>=LOG_INTERVAL_SECONDS
             if fresh and due and mode=='AUTO':last_logged_at=time.time();to_log=snapshot
             else:to_log=None
         if to_log is not None:
-            try:log_sensor_snapshot(to_log,'AUTO','Scheduled 3-minute reading')
-            except Exception as e:print('[DATABASE] Sensor log failed:',e)
+            try:
+                log_sensor_snapshot(to_log,'AUTO','Scheduled 3-minute reading')
+                print('[DATABASE]', now_iso(), 'Scheduled 3-minute reading saved', 'Arduino uptime:', to_log.get('uptime_s'), 'ESP uptime:', to_log.get('esp_uptime_s'), flush=True)
+            except Exception as e:print('[DATABASE] Sensor log failed:',e, flush=True)
 
 class DualStackServer(ThreadingHTTPServer):
     address_family=socket.AF_INET6;daemon_threads=True
@@ -335,7 +354,7 @@ print('AUTO log interval: 180 seconds (3 minutes)')
 print('ESP upload       : POST /api/readings')
 print('Mode commands    : GET response to device upload includes mode_command')
 print('Server file       :',os.path.abspath(__file__))
-print('Server version    : 3 (login fix)')
+print('Server version    : Phase 6C (connectivity diagnostics)')
 print('Password source   :',PASSWORD_SOURCE)
 print('Admin login      :', 'ENABLED' if control_enabled() else 'DISABLED - set MYSMARTPLUG_ADMIN_PASSWORD environment variable')
 print('===================================')
