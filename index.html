@@ -113,7 +113,7 @@
             <button class="mode-btn" type="button" data-mode-button="MAINTENANCE">MAINTENANCE</button>
             <button class="mode-btn" type="button" data-mode-button="SLEEP">SLEEP</button>
           </div>
-          <p class="mode-description" id="mode-description">Automatic monitoring is active. Readings are updated live and saved to history every 3 minutes.</p>
+          <p class="mode-description" id="mode-description">Automatic protection and monitoring are active when the outlet is enabled. Readings are saved to history every 3 minutes.</p>
           <div class="maintenance-actions" id="maintenance-actions" hidden>
             <span class="maintenance-label">MAINTENANCE ACTION</span>
             <p>When the device is sleeping, use this control to request that it wake and return to MAINTENANCE mode.</p>
@@ -149,14 +149,6 @@
               <span class="reading-value">
                 <span id="temperature">--</span>
                 <small>&deg;C</small>
-              </span>
-            </div>
-
-            <div class="reading">
-              <span class="reading-label">Power</span>
-              <span class="reading-value">
-                <span id="power">--</span>
-                <small>W</small>
               </span>
             </div>
 
@@ -199,18 +191,18 @@
                 <span class="outlet-badge"><span class="status-dot"></span><span id="outlet-status">--</span></span>
 
                 <div class="control-buttons" id="control-buttons" hidden>
-                  <button class="btn btn-primary" id="btn-on" type="button">Turn ON</button>
-                  <button class="btn" id="btn-off" type="button">Turn OFF</button>
+                  <button class="btn" id="btn-on" aria-pressed="false" type="button">Turn ON</button>
+                  <button class="btn" id="btn-off" aria-pressed="false" type="button">Turn OFF</button>
                 </div>
               </div>
 
-              <div class="control-locked" id="control-locked">
+              <div class="control-locked" id="control-locked" hidden>
                 <span id="control-locked-text">Log in as admin to switch the outlet.</span>
                 <button class="btn" id="control-login-btn" type="button">Admin Log In</button>
               </div>
 
               <p class="control-msg" id="control-msg" role="status" aria-live="polite"></p>
-              <p class="control-hint">If the outlet disconnects because of an unsafe condition, it stays off until the condition clears and you turn it ON again here.</p>
+              <p class="control-hint" hidden>After startup or a trip, inspect the cause, press Turn OFF, wait for confirmation, then press Turn ON. No automatic reconnection. Both electrical sensors must be enabled.</p>
             </div>
 
           </div>
@@ -233,7 +225,7 @@
           <article class="feature">
             <span class="step-num">02 — Process</span>
             <h3>Process</h3>
-            <p>The microcontroller checks those readings against defined safety thresholds.</p>
+            <p>The microcontroller checks voltage and current against configurable thresholds. Temperature is monitored only.</p>
           </article>
 
           <article class="feature">
@@ -306,8 +298,8 @@
           </div>
           <div class="history-table-wrap">
             <table class="history-table">
-              <thead><tr><th>#</th><th>Date &amp; Time</th><th>Voltage (V)</th><th>Current (A)</th><th>Temperature (°C)</th><th>Power (W)</th><th>Mode</th></tr></thead>
-              <tbody id="history-body"><tr><td colspan="7">No records loaded.</td></tr></tbody>
+              <thead><tr><th>#</th><th>Date &amp; Time</th><th>Voltage (V)</th><th>Current (A)</th><th>Temperature (°C)</th><th>Mode</th></tr></thead>
+              <tbody id="history-body"><tr><td colspan="6">No records loaded.</td></tr></tbody>
             </table>
           </div>
         </div>
@@ -322,11 +314,11 @@
         <div class="faq-list">
           <div class="faq-item">
             <h3>What does My Smart Plug protect against?</h3>
-            <p>It continuously monitors voltage, current, and temperature, and automatically disconnects the appliance if any of these move outside a safe range — helping prevent overheating, overcurrent, and voltage-related damage.</p>
+            <p>It monitors voltage, current and temperature. The controller disconnects the outlet for electrical threshold violations or invalid electrical readings. Temperature is monitored only; thermal protection is not configured.</p>
           </div>
           <div class="faq-item">
             <h3>What happens if the connection to the app or network is lost?</h3>
-            <p>Core safety logic runs locally on the device. Even without an active connection, My Smart Plug keeps monitoring and can still disconnect the appliance automatically when an unsafe condition is detected.</p>
+            <p>Electrical protection runs locally even if the control connection is lost. The website cannot confirm the outlet state while offline.</p>
           </div>
           <div class="faq-item">
             <h3>Will I be notified when something goes wrong?</h3>
@@ -334,11 +326,11 @@
           </div>
           <div class="faq-item">
             <h3>Can I still control the outlet manually?</h3>
-            <p>Yes. The web interface lets you view live readings and control the connected outlet remotely, alongside the automatic protection running in the background.</p>
+            <p>Yes. The web interface lets you view live readings and control the connected outlet remotely in MAINTENANCE mode, alongside the automatic protection running in the background.</p>
           </div>
           <div class="faq-item">
             <h3>Does the outlet turn back on by itself after a disconnection?</h3>
-            <p>No. It stays off until the unsafe condition clears and you choose to reconnect it through the web interface, so the appliance isn't exposed to the same risk again automatically.</p>
+            <p>No. Inspect the cause and remove an unsafe load before pressing Turn OFF, then Turn ON. Protection remains active after reconnection.</p>
           </div>
         </div>
       </section>
@@ -370,6 +362,6 @@
     </form>
   </dialog>
 
-    <script src="mysmartplug.js?v=8"></script>
+    <script src="mysmartplug.js?v=6B5A"></script>
 </body>
 </html>
